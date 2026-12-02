@@ -542,6 +542,49 @@ def load_month_files(period):
     return out
 
 
+# 한 채널에 파일을 여러 개 올릴 수 있다. 보관할 때는 '유통', '유통#2', '유통#3' ... 처럼
+# 채널명 뒤에 번호를 붙여 따로 저장한다 (DB 표 구조는 그대로).
+FILE_NO = "#"
+
+
+def _file_order(key, name):
+    if key == name:
+        return 1
+    tail = key[len(name) + len(FILE_NO):]
+    return int(tail) if tail.isdigit() else 9999
+
+
+def ch_files(files, name):
+    """files 에서 그 채널의 파일 목록 [(파일명, bytes), ...] — 올린 순서대로"""
+    keys = [k for k, v in (files or {}).items()
+            if (k == name or k.startswith(name + FILE_NO)) and v and v[1]]
+    return [files[k] for k in sorted(keys, key=lambda k: _file_order(k, name))]
+
+
+def pack_ch_files(name, items):
+    """[(파일명, bytes), ...] → {'유통': ..., '유통#2': ..., ...}"""
+    return {(name if i == 0 else "{}{}{}".format(name, FILE_NO, i + 1)): it
+            for i, it in enumerate(items)}
+
+
+def add_ch_files(items, new_items):
+    """기존 파일 목록에 새 파일을 더한다.
+       같은 이름이면 새 파일로 바꾸고, 내용이 똑같은 파일은 두 번 넣지 않는다 (매출 이중 집계 방지).
+       반환: (새 목록, 건너뛴 파일명 목록)"""
+    out = list(items)
+    skipped = []
+    for fn, data in new_items:
+        if any(d == data for _, d in out):
+            skipped.append(fn)
+            continue
+        same = [i for i, (f, _) in enumerate(out) if f == fn]
+        if same:
+            out[same[0]] = (fn, data)
+        else:
+            out.append((fn, data))
+    return out, skipped
+
+
 HISTORY_FILE = BASE / "결과" / "월별추이.json"
 
 
@@ -1117,15 +1160,21 @@ def run_calc(snap=None):
     checks = load_cost_checks(snap["period"])
     results, errs = [], []
     for ch in snap["channels"]:
-        got = snap["files"].get(ch["name"])
-        if got is None:
+        got = ch_files(snap["files"], ch["name"])
+        if not got:
             errs.append("{} — 파일 없음 (건너뜀)".format(ch["name"]))
             continue
-        fname, data = got
-        try:
-            rows = E.read_sales(io.BytesIO(data), fname)
-        except Exception as e:
-            errs.append("{} ({}) — {}".format(ch["name"], fname, e))
+        # 여러 파일이면 행을 이어 붙여 한 채널로 계산한다.
+        # 하나라도 못 읽으면 일부만 합친 숫자가 나오지 않도록 그 채널은 통째로 건너뛴다.
+        rows, bad = [], None
+        for fname, data in got:
+            try:
+                rows.extend(E.read_sales(io.BytesIO(data), fname))
+            except Exception as e:
+                bad = "{} ({}) — {}".format(ch["name"], fname, e)
+                break
+        if bad:
+            errs.append(bad + "  → 이 채널은 계산에서 빠졌습니다. 파일을 고쳐 다시 올리거나 지워 주세요.")
             continue
         results.append(E.calc_channel(ch, rows, snap["cost"], snap["fee"],
                                       ov, snap["fee_override"], snap["origin"], checks))
@@ -1264,42 +1313,57 @@ if VIEW == "input":
                "`품목명[규격]코드` · `수량` · `판매액`  "
                "(`품목그룹3코드` 가 있으면 배송비를 자동 분리합니다)")
     st.caption("올린 파일은 **그 달에 자동으로 보관**됩니다. 새로고침하거나 나갔다 들어와도 그대로 남습니다.")
+    st.caption("한 채널에 파일을 **여러 개** 올릴 수 있습니다 (예: 유통 파일 2개). "
+               "올린 파일의 매출을 모두 합쳐 그 채널로 계산합니다. "
+               "같은 이름의 파일을 다시 올리면 새 파일로 바뀝니다.")
     kept = load_month_files(period)                  # 그 달에 보관해 둔 파일
-    uploads = {}
-    fresh = {}
     cols = st.columns(min(len(channels), 4) or 1)
+
+    def _save_channel(name, items):
+        """그 채널의 파일 목록만 바꿔서 그 달 보관분 전체를 다시 저장"""
+        rest = {k: v for k, v in kept.items()
+                if v and v[1] and k != "__없음__"
+                and not (k == name or k.startswith(name + FILE_NO))}
+        rest.update(pack_ch_files(name, items))
+        save_month_files(period, rest or {"__없음__": ("", b"")})
+
     for i, ch in enumerate(channels):
+        name = ch["name"]
         with cols[i % len(cols)]:
-            up = st.file_uploader(ch["name"], type=["xlsx", "xlsm", "csv"],
-                                  key="up_%s_%s" % (period, ch["name"]))
-            uploads[ch["name"]] = up
-            if up is not None:
-                fresh[ch["name"]] = (up.name, up.getvalue())
-            elif kept.get(ch["name"]) and kept[ch["name"]][1]:
-                _fn = kept[ch["name"]][0]
-                st.caption("✅ 보관됨 — **{}**".format(_fn))
-                if st.button("지우기", key="delfile_%s_%s" % (period, ch["name"])):
-                    _rest = {k: v for k, v in kept.items() if k != ch["name"]}
-                    save_month_files(period, _rest or {"__없음__": ("", b"")})
-                    st.rerun()
+            # 올린 파일은 바로 보관 목록으로 옮기고 올리기 칸은 비운다 (번호를 바꿔 새 칸으로)
+            nkey = "upn_%s_%s" % (period, name)
+            ups = st.file_uploader(name, type=["xlsx", "xlsm", "csv"],
+                                   accept_multiple_files=True,
+                                   key="upm_%s_%s_%d" % (period, name,
+                                                         st.session_state.get(nkey, 0)))
+            mine = ch_files(kept, name)
+            if ups:
+                merged, skipped = add_ch_files(mine, [(u.name, u.getvalue()) for u in ups])
+                _save_channel(name, merged)
+                st.session_state[nkey] = st.session_state.get(nkey, 0) + 1
+                if skipped:
+                    st.session_state["_up_flash"] = (
+                        "{} — 이미 올린 파일과 내용이 같아 건너뛰었습니다: {}"
+                        .format(name, ", ".join(skipped)))
+                st.rerun()
+            if mine:
+                for j, (_fn, _data) in enumerate(mine):
+                    _c = st.columns([5, 2])
+                    _c[0].caption("✅ {}. **{}**".format(j + 1, _fn))
+                    if _c[1].button("지우기", key="delfile_%s_%s_%d" % (period, name, j)):
+                        _save_channel(name, [x for k, x in enumerate(mine) if k != j])
+                        st.rerun()
             else:
                 st.caption("아직 없음")
 
-    # 새로 올린 파일은 즉시 그 달에 보관 (계산을 누르지 않아도 남는다)
-    if fresh:
-        _sig = tuple(sorted((k, v[0], len(v[1])) for k, v in fresh.items()))
-        if st.session_state.get("kept_sig_%s" % period) != _sig:
-            merged = {k: v for k, v in kept.items() if v[1] and k != "__없음__"}
-            merged.update(fresh)
-            save_month_files(period, merged)
-            st.session_state["kept_sig_%s" % period] = _sig
-            kept = merged
+    if st.session_state.get("_up_flash"):
+        st.warning(st.session_state.pop("_up_flash"))
 
-    have = [ch["name"] for ch in channels
-            if uploads.get(ch["name"]) is not None
-            or (kept.get(ch["name"]) and kept[ch["name"]][1])]
+    have = ["{}({})".format(ch["name"], len(ch_files(kept, ch["name"])))
+            if len(ch_files(kept, ch["name"])) > 1 else ch["name"]
+            for ch in channels if ch_files(kept, ch["name"])]
     if have:
-        st.success("{} 에 파일 {}개 — {}".format(period, len(have), " · ".join(have)))
+        st.success("{} 에 채널 {}개 — {}".format(period, len(have), " · ".join(have)))
 
     st.divider()
 
@@ -1777,11 +1841,7 @@ if VIEW == "input":
            결과 화면에서는 입력 위젯이 그려지지 않으므로, 재계산 때 이 값을 쓴다."""
         files = {}
         for ch in channels:
-            up = uploads.get(ch["name"])
-            if up is not None:
-                files[ch["name"]] = (up.name, up.getvalue())
-            elif kept.get(ch["name"]) and kept[ch["name"]][1]:
-                files[ch["name"]] = kept[ch["name"]]
+            files.update(pack_ch_files(ch["name"], ch_files(kept, ch["name"])))
         return {
             "channels": [dict(c) for c in channels], "files": files,
             "cost": cost, "fee": fee, "origin": origin, "conflicts": conflicts,
@@ -1792,9 +1852,8 @@ if VIEW == "input":
 
 
     ready = cost is not None and (
-        any(uploads.get(ch["name"]) is not None for ch in channels)
-        or any(kept.get(ch["name"]) and kept[ch["name"]][1] for ch in channels)
-        or any(ch["name"] in _prev for ch in channels))
+        any(ch_files(kept, ch["name"]) for ch in channels)
+        or any(ch_files(_prev, ch["name"]) for ch in channels))
     if st.button("이익률 계산", type="primary", disabled=not ready, width="stretch"):
         # 입력한 카드수수료·샘플비용을 이 달에 자동 보관 —
         # 저장 버튼을 따로 누르지 않아도 새로고침 후에 그대로 남는다
@@ -1816,13 +1875,12 @@ if VIEW == "input":
             for e in errs:
                 st.warning(e)
 
-    _now_up = any(uploads.get(ch["name"]) is not None for ch in channels)
-    _keep_names = [ch["name"] for ch in channels
-                   if kept.get(ch["name"]) and kept[ch["name"]][1]]
-    if _keep_names and not _now_up:
+    _keep_n = sum(len(ch_files(kept, ch["name"])) for ch in channels)
+    _keep_names = [ch["name"] for ch in channels if ch_files(kept, ch["name"])]
+    if _keep_names:
         st.info("{} 에 보관된 매출 파일 **{}개** 로 계산합니다 — {}\n\n"
-                "새 파일을 올리면 그 채널만 덮어씁니다."
-                .format(period, len(_keep_names), " · ".join(_keep_names)))
+                "새 파일을 올리면 그 채널에 추가됩니다 (같은 이름이면 바뀝니다)."
+                .format(period, _keep_n, " · ".join(_keep_names)))
     elif not ready:
         if cost is None:
             st.info("먼저 사이드바에서 **이익률 마스터** 를 지정하세요.")

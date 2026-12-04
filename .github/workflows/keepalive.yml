@@ -1,0 +1,50 @@
+# Supabase 무료 플랜은 7일 동안 접속이 없으면 프로젝트를 멈춘다.
+# 3일마다 DB 에 가볍게 접속해서 멈추지 않게 한다.
+#
+# 필요한 설정 (한 번만):
+#   저장소 Settings → Secrets and variables → Actions → New repository secret
+#     Name:   SUPABASE_DB_URL
+#     Secret: Streamlit Secrets 의 [db] url 값과 같은 주소
+#
+# 수동 실행: Actions 탭 → "Supabase 깨우기" → Run workflow
+
+name: Supabase 깨우기
+
+on:
+  schedule:
+    - cron: "17 0 */3 * *"     # 3일마다 09:17 (한국 시간)
+  workflow_dispatch:
+
+permissions:
+  actions: write               # 아래 '자동 실행 유지' 단계용
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: DB 접속
+        env:
+          DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$DB_URL" ]; then
+            echo "::error::SUPABASE_DB_URL 비밀값이 없습니다. 저장소 Settings → Secrets → Actions 에 추가하세요."
+            exit 1
+          fi
+          pip install --quiet "psycopg[binary]>=3.1"
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ["DB_URL"], connect_timeout=30) as cn:
+              n = cn.execute("select count(*) from monthly_result").fetchone()[0]
+              cn.execute("insert into sync_log(kind, detail) values ('keepalive', 'GitHub Actions')")
+              cn.commit()
+          print(f"접속 성공 — monthly_result {n}줄")
+          PY
+
+      # GitHub 은 저장소에 60일간 커밋이 없으면 예약 실행을 꺼버린다. 매번 다시 켜 둔다.
+      - name: 자동 실행 유지
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"

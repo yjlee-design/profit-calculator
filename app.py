@@ -1361,15 +1361,19 @@ if VIEW == "input":
                         "{} — 이미 올린 파일과 내용이 같아 건너뛰었습니다: {}"
                         .format(name, ", ".join(skipped)))
                 st.rerun()
+            # 목록은 st.empty 안에 통째로 그린다. 파일 수가 줄어도 지운 줄이
+            # 흐린 채로 화면에 남지 않게 하려는 것 (Streamlit 은 사라진 위젯을 잠시 흐리게 남긴다)
+            _box = st.empty().container()
             if mine:
                 for j, (_fn, _data) in enumerate(mine):
-                    _c = st.columns([5, 2])
+                    _c = _box.columns([3, 2], vertical_alignment="center")
                     _c[0].caption("✅ {}. **{}** · {:,.0f}KB".format(j + 1, _fn, len(_data) / 1024))
-                    if _c[1].button("지우기", key="delfile_%s_%s_%d" % (period, name, j)):
+                    # 버튼 key 에 파일 내용 크기를 넣어, 지운 뒤 번호가 당겨져도 다른 파일 버튼으로 착각하지 않게
+                    if _c[1].button("지우기", key="delfile_%s_%s_%d_%d" % (period, name, j, len(_data))):
                         _save_channel(name, [x for k, x in enumerate(mine) if k != j])
                         st.rerun()
             else:
-                st.caption("아직 없음")
+                _box.caption("아직 없음")
 
     if st.session_state.get("_up_flash"):
         st.warning(st.session_state.pop("_up_flash"))

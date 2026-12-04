@@ -907,11 +907,75 @@ def _row(get):
 
 def read_sales(src, filename=""):
     """이카운트 다운로드(xlsx/csv) → 행 리스트"""
+    return read_sales_report(src, filename)[0]
+
+
+_TOTAL_MARKS = ("합계", "소계", "총계")
+
+
+def _is_total_line(raw):
+    """행 어딘가에 '합계'·'소계'·'총계' 글자가 따로 적혀 있으면 합계행"""
+    for v in raw:
+        if isinstance(v, str):
+            t = re.sub(r"[\[\]()<>【】\s:]", "", unicodedata.normalize("NFKC", v))
+            if t in _TOTAL_MARKS:
+                return True
+    return False
+
+
+def _scan_rows(lines, col):
+    """헤더 아래 줄들을 읽어 (계산에 쓸 행, 점검 정보)를 돌려준다.
+       품목코드가 비어 있는데 판매액이 있는 줄은 계산에서 빠지므로 금액을 따로 모아 알린다.
+       단, 위 줄들의 합과 같은 금액이면 합계·소계 줄로 보고 무시한다."""
+    rows = []
+    info = {"amount": 0.0, "nocode_n": 0, "nocode_amt": 0.0, "nocode_examples": []}
+    running = 0.0          # 처음부터 더한 판매액 (총합계 줄 판별용)
+    since_sub = 0.0        # 마지막 소계 이후 판매액 (소계 줄 판별용)
+    for raw in lines:
+        get = lambda f: _pick(raw, col, f)
+        code = get("code")
+        if is_junk(code, get("name")):
+            since_sub = 0.0
+            continue
+        amt = num(get("amount"))
+        if not code_key(code):
+            if not amt:
+                continue
+            if _is_total_line(raw):                 # '합계' 라고 적힌 줄
+                since_sub = 0.0
+                continue
+            if (abs(amt - running) <= 1 or abs(amt - since_sub) <= 1) and running:
+                since_sub = 0.0                     # 숫자만 있는 합계·소계 줄
+                continue
+            info["nocode_n"] += 1
+            info["nocode_amt"] += amt
+            nm = str(get("name") or "").strip()
+            if nm and len(info["nocode_examples"]) < 3:
+                info["nocode_examples"].append(nm)
+            running += amt
+            since_sub += amt
+            continue
+        r = _row(get)
+        rows.append(r)
+        info["amount"] += r["amount"]
+        running += r["amount"]
+        since_sub += r["amount"]
+    info["rows"] = len(rows)
+    return rows, info
+
+
+def read_sales_report(src, filename=""):
+    """이카운트 다운로드(xlsx/csv) → (행 리스트, 점검 정보)
+       점검 정보: sheet, rows, amount(계산에 들어간 판매액),
+                 nocode_n·nocode_amt·nocode_examples(품목코드 없어 빠진 줄),
+                 other_sheets[(시트, 줄 수, 판매액)] (읽지 않은 다른 시트)"""
     if str(filename or getattr(src, "name", src)).lower().endswith(".csv"):
-        return _read_sales_csv(src, filename)
+        rows, info = _read_sales_csv(src, filename)
+        info.update(sheet="csv", other_sheets=[])
+        return rows, info
 
     wb = open_wb(src, read_only=True, data_only=True)
-    best = None
+    found = []                                   # [(시트, 행, 정보)]
     seen_sheets = []
     try:
         for ws in wb.worksheets:
@@ -924,19 +988,22 @@ def read_sales(src, filename=""):
             _, opt = find_header(ws, {k: COLUMN_ALIASES[k] for k in ("group_code", "group_name", "name")})
             if opt:
                 col.update(opt)
-            rows = []
-            for raw in ws.iter_rows(min_row=hr + 1, values_only=True):
-                get = lambda f: _pick(raw, col, f)
-                if not code_key(get("code")) or is_junk(get("code"), get("name")):
-                    continue
-                rows.append(_row(get))
-            if rows and (best is None or len(rows) > len(best)):
-                best = rows
+            if "name" not in col:                # 빠진 줄을 품목명으로 알려주기 위해 품목명 열만 따로 찾는다
+                _hdr = next(ws.iter_rows(min_row=hr, max_row=hr, values_only=True), ())
+                _, nm = find_header(None, {"name": COLUMN_ALIASES["name"]}, rows=[_hdr])
+                if nm:
+                    col.update(nm)
+            rows, info = _scan_rows(ws.iter_rows(min_row=hr + 1, values_only=True), col)
+            if rows:
+                found.append((ws.title, rows, info))
     finally:
         wb.close()
-    if best is None:
+    if not found:
         raise ValueError(_why_failed(seen_sheets))
-    return best
+    best = max(found, key=lambda x: len(x[1]))   # 줄이 가장 많은 시트를 쓴다
+    info = dict(best[2], sheet=best[0])
+    info["other_sheets"] = [(t, len(r), i["amount"]) for t, r, i in found if t != best[0]]
+    return best[1], info
 
 
 def _peek_headers(ws, scan=25):
@@ -994,13 +1061,7 @@ def _read_sales_csv(src, filename=""):
                     col[field] = seen[norm(a)]
                     break
         if all(f in col for f in ("code", "qty", "amount")):
-            rows = []
-            for line2 in table[hr + 1:]:
-                get = lambda f: _pick(line2, col, f)
-                if not code_key(get("code")) or is_junk(get("code"), get("name")):
-                    continue
-                rows.append(_row(get))
-            return rows
+            return _scan_rows(table[hr + 1:], col)
     raise ValueError("csv 에서 헤더를 찾지 못했습니다.")
 
 

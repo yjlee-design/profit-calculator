@@ -569,7 +569,8 @@ def pack_ch_files(name, items):
 
 def add_ch_files(items, new_items):
     """기존 파일 목록에 새 파일을 더한다.
-       같은 이름이면 새 파일로 바꾸고, 내용이 똑같은 파일은 두 번 넣지 않는다 (매출 이중 집계 방지).
+       이름이 같아도 내용이 다르면 둘 다 남긴다 (이카운트 파일은 이름이 같은 경우가 많다).
+       내용이 똑같은 파일만 두 번 넣지 않는다 (매출 이중 집계 방지).
        반환: (새 목록, 건너뛴 파일명 목록)"""
     out = list(items)
     skipped = []
@@ -577,11 +578,7 @@ def add_ch_files(items, new_items):
         if any(d == data for _, d in out):
             skipped.append(fn)
             continue
-        same = [i for i, (f, _) in enumerate(out) if f == fn]
-        if same:
-            out[same[0]] = (fn, data)
-        else:
-            out.append((fn, data))
+        out.append((fn, data))
     return out, skipped
 
 
@@ -1159,6 +1156,7 @@ def run_calc(snap=None):
 
     checks = load_cost_checks(snap["period"])
     results, errs = [], []
+    file_checks = []          # 파일마다 (채널, 파일명, 점검 정보) — 매출 합계 확인용
     for ch in snap["channels"]:
         got = ch_files(snap["files"], ch["name"])
         if not got:
@@ -1166,16 +1164,33 @@ def run_calc(snap=None):
             continue
         # 여러 파일이면 행을 이어 붙여 한 채널로 계산한다.
         # 하나라도 못 읽으면 일부만 합친 숫자가 나오지 않도록 그 채널은 통째로 건너뛴다.
-        rows, bad = [], None
+        rows, bad, infos = [], None, []
         for fname, data in got:
             try:
-                rows.extend(E.read_sales(io.BytesIO(data), fname))
+                _r, _info = E.read_sales_report(io.BytesIO(data), fname)
             except Exception as e:
                 bad = "{} ({}) — {}".format(ch["name"], fname, e)
                 break
+            rows.extend(_r)
+            infos.append((ch["name"], fname, _info))
         if bad:
             errs.append(bad + "  → 이 채널은 계산에서 빠졌습니다. 파일을 고쳐 다시 올리거나 지워 주세요.")
+            file_checks.append((ch["name"], bad.split(" — ")[0], None))
             continue
+        file_checks.extend(infos)
+        for _ch, _fn, _i in infos:
+            # 계산에서 빠진 매출을 숨기지 않고 알린다
+            if _i["nocode_amt"]:
+                errs.append("{} ({}) — 품목코드가 빈 줄 {}개, 판매액 {:,.0f}원이 계산에서 빠졌습니다{}. "
+                            "이카운트에서 코드를 채워 다시 받으세요."
+                            .format(_ch, _fn, _i["nocode_n"], _i["nocode_amt"],
+                                    " (예: {})".format(", ".join(_i["nocode_examples"]))
+                                    if _i["nocode_examples"] else ""))
+            for _t, _n, _a in _i.get("other_sheets", []):
+                if _a:
+                    errs.append("{} ({}) — '{}' 시트만 읽었습니다. 다른 시트 '{}' 의 판매액 "
+                                "{:,.0f}원({}줄)은 계산에 들어가지 않았습니다. 필요하면 따로 저장해 "
+                                "파일로 추가해 주세요.".format(_ch, _fn, _i["sheet"], _t, _a, _n))
         results.append(E.calc_channel(ch, rows, snap["cost"], snap["fee"],
                                       ov, snap["fee_override"], snap["origin"], checks))
     if not results:
@@ -1189,7 +1204,7 @@ def run_calc(snap=None):
     buf = io.BytesIO()
     wb.save(buf)
     st.session_state["out"] = {
-        "results": results, "total": total, "errs": errs,
+        "results": results, "total": total, "errs": errs, "file_checks": file_checks,
         "xlsx": buf.getvalue(), "period": snap["period"],
         "manual_used": {k: v for k, v in manual.items() if v is not None},
     }
@@ -1315,7 +1330,7 @@ if VIEW == "input":
     st.caption("올린 파일은 **그 달에 자동으로 보관**됩니다. 새로고침하거나 나갔다 들어와도 그대로 남습니다.")
     st.caption("한 채널에 파일을 **여러 개** 올릴 수 있습니다 (예: 유통 파일 2개). "
                "올린 파일의 매출을 모두 합쳐 그 채널로 계산합니다. "
-               "같은 이름의 파일을 다시 올리면 새 파일로 바뀝니다.")
+               "파일을 고쳐 다시 올릴 때는 예전 파일을 **지우기** 로 빼 주세요 (둘 다 남으면 매출이 두 번 더해집니다).")
     kept = load_month_files(period)                  # 그 달에 보관해 둔 파일
     cols = st.columns(min(len(channels), 4) or 1)
 
@@ -1349,7 +1364,7 @@ if VIEW == "input":
             if mine:
                 for j, (_fn, _data) in enumerate(mine):
                     _c = st.columns([5, 2])
-                    _c[0].caption("✅ {}. **{}**".format(j + 1, _fn))
+                    _c[0].caption("✅ {}. **{}** · {:,.0f}KB".format(j + 1, _fn, len(_data) / 1024))
                     if _c[1].button("지우기", key="delfile_%s_%s_%d" % (period, name, j)):
                         _save_channel(name, [x for k, x in enumerate(mine) if k != j])
                         st.rerun()
@@ -1879,7 +1894,7 @@ if VIEW == "input":
     _keep_names = [ch["name"] for ch in channels if ch_files(kept, ch["name"])]
     if _keep_names:
         st.info("{} 에 보관된 매출 파일 **{}개** 로 계산합니다 — {}\n\n"
-                "새 파일을 올리면 그 채널에 추가됩니다 (같은 이름이면 바뀝니다)."
+                "새 파일을 올리면 그 채널에 추가됩니다."
                 .format(period, _keep_n, " · ".join(_keep_names)))
     elif not ready:
         if cost is None:
@@ -2093,6 +2108,34 @@ if VIEW == "result" and out:
                 delta="이익 계산 제외", delta_color="off")
     m[3].metric("총이익액", WON.format(total["profit"]) + " 원")
     m[4].metric("이익률 (배송 제외)", "{:.2f} %".format(profit_rate(total["profit"], total["sales"]) * 100))
+    _fc = out.get("file_checks") or []
+    if _fc:
+        _nc = sum((i or {}).get("nocode_amt", 0) for _, _, i in _fc)
+        _os = sum(a for _, _, i in _fc for _, _, a in (i or {}).get("other_sheets", []))
+        _bad = sum(1 for _, _, i in _fc if i is None)
+        _flags = []
+        if _bad:
+            _flags.append("읽기 실패 {}개".format(_bad))
+        if _nc:
+            _flags.append("코드 없어 빠진 판매액 {:,.0f}원".format(_nc))
+        if _os:
+            _flags.append("읽지 않은 시트 판매액 {:,.0f}원".format(_os))
+        with st.expander("파일별 매출 합계 확인 — 파일 {}개 · {}".format(
+                len(_fc), ("⚠ " + " · ".join(_flags)) if _flags else "빠진 매출 없음"),
+                expanded=bool(_flags)):
+            st.caption("이카운트 화면의 채널별 합계와 '계산에 들어간 판매액'을 비교해 보세요. "
+                       "총매출은 이 금액들의 합입니다 (배송비 포함).")
+            st.dataframe(pd.DataFrame([{
+                "채널": c, "파일": f,
+                "읽은 시트": (i or {}).get("sheet", "읽기 실패"),
+                "읽은 줄": (i or {}).get("rows", 0),
+                "계산에 들어간 판매액": (i or {}).get("amount", 0.0),
+                "빠진 판매액 (코드 없음)": (i or {}).get("nocode_amt", 0.0),
+                "읽지 않은 시트 판매액": sum(a for _, _, a in (i or {}).get("other_sheets", [])),
+            } for c, f, i in _fc]), hide_index=True, width="stretch",
+                column_config={k: st.column_config.NumberColumn(format="localized")
+                               for k in ("계산에 들어간 판매액", "빠진 판매액 (코드 없음)",
+                                         "읽지 않은 시트 판매액")})
     miss = E.missing_rows(results)
     sus = E.suspect_rows(results)
     m[5].metric("원가 미매칭", "{}건".format(len(miss) + len(sus)),

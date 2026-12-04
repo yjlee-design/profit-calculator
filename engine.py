@@ -923,6 +923,18 @@ def _is_total_line(raw):
     return False
 
 
+_STAMP = re.compile(r"^\s*\d{4}[./-]\d{1,2}[./-]\d{1,2}(\s*(오전|오후|AM|PM)?\s*\d{1,2}:\d{2}(:\d{2})?)?\s*$",
+                    re.IGNORECASE)
+
+
+def _is_stamp(v):
+    """이카운트 엑셀 맨 아래에 찍히는 '2026/12/04 오후 3:53:11' 같은 날짜·시각 칸"""
+    import datetime as _dt
+    if isinstance(v, (_dt.datetime, _dt.date)):
+        return True
+    return isinstance(v, str) and bool(_STAMP.match(v))
+
+
 def _scan_rows(lines, col):
     """헤더 아래 줄들을 읽어 (계산에 쓸 행, 점검 정보)를 돌려준다.
        품목코드가 비어 있는데 판매액이 있는 줄은 계산에서 빠지므로 금액을 따로 모아 알린다.
@@ -938,6 +950,8 @@ def _scan_rows(lines, col):
             since_sub = 0.0
             continue
         amt = num(get("amount"))
+        if _is_stamp(code) and not amt and not num(get("qty")):
+            continue                                # 파일 맨 아래 '내려받은 시각' 줄
         if not code_key(code):
             if not amt:
                 continue

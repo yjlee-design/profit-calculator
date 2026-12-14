@@ -484,10 +484,14 @@ def save_month_files(period, files):
     try:
         d = INPUT_DIR_SAVE / period
         d.mkdir(parents=True, exist_ok=True)
+        want = {"{}__{}".format(ch, fn): data for ch, (fn, data) in files.items()}
         for old in d.glob("*"):
-            old.unlink()
-        for ch, (fn, data) in files.items():
-            (d / "{}__{}".format(ch, fn)).write_bytes(data)
+            if old.name not in want:          # 이번에 없는 것만 지운다
+                old.unlink()
+        for name, data in want.items():
+            f = d / name
+            if not f.exists() or f.read_bytes() != data:
+                f.write_bytes(data)           # 똑같으면 안 건드림 -> 파일 시각 보존
     except OSError:
         pass
 
@@ -561,6 +565,13 @@ def ch_files(files, name):
     return [files[k] for k in sorted(keys, key=lambda k: _file_order(k, name))]
 
 
+def ch_file_keys(files, name):
+    """ch_files 와 같은 순서의 보관 키 목록 ('유통', '유통#2', ...) — 등록 시각 조회용"""
+    keys = [k for k, v in (files or {}).items()
+            if (k == name or k.startswith(name + FILE_NO)) and v and v[1]]
+    return sorted(keys, key=lambda k: _file_order(k, name))
+
+
 def pack_ch_files(name, items):
     """[(파일명, bytes), ...] → {'유통': ..., '유통#2': ..., ...}"""
     return {(name if i == 0 else "{}{}{}".format(name, FILE_NO, i + 1)): it
@@ -580,6 +591,44 @@ def add_ch_files(items, new_items):
             continue
         out.append((fn, data))
     return out, skipped
+
+def fmt_when(ts):
+    """등록 시각을 '2026-12-14 10:44 (오늘)' 처럼 보기 좋게 (한국 시간 기준)"""
+    import datetime as _dt
+    if not isinstance(ts, _dt.datetime):
+        return ""
+    if ts.tzinfo:                      # DB 의 timestamptz → 한국 시간으로 환산
+        kst = _dt.timezone(_dt.timedelta(hours=9))
+        ts, now = ts.astimezone(kst), _dt.datetime.now(kst)
+    else:                              # 내 PC 파일 시각은 이미 현지 시간
+        now = _dt.datetime.now()
+    days = (now.date() - ts.date()).days
+    tag = "오늘" if days == 0 else "어제" if days == 1 else (
+        "%d일 전" % days if days > 1 else "")
+    out = ts.strftime("%Y-%m-%d %H:%M")
+    return "%s (%s)" % (out, tag) if tag else out
+
+
+def load_month_file_times(period):
+    """{채널명: 등록 시각}  — 매출 파일을 언제 올렸는지. 없으면 {}"""
+    if db.enabled():
+        try:
+            got = db_read("month_file_times", period)
+            if got:
+                return got
+        except Exception:
+            pass
+    out = {}
+    try:
+        import datetime as _dt
+        d = INPUT_DIR_SAVE / period
+        if d.is_dir():
+            for f in d.glob("*__*"):
+                ch = f.name.split("__", 1)[0]
+                out[ch] = _dt.datetime.fromtimestamp(f.stat().st_mtime)
+    except OSError:
+        pass
+    return out
 
 
 HISTORY_FILE = BASE / "결과" / "월별추이.json"
@@ -1332,6 +1381,7 @@ if VIEW == "input":
                "올린 파일의 매출을 모두 합쳐 그 채널로 계산합니다. "
                "파일을 고쳐 다시 올릴 때는 예전 파일을 **지우기** 로 빼 주세요 (둘 다 남으면 매출이 두 번 더해집니다).")
     kept = load_month_files(period)                  # 그 달에 보관해 둔 파일
+    kept_times = load_month_file_times(period)       # 언제 올렸는지
     cols = st.columns(min(len(channels), 4) or 1)
 
     def _save_channel(name, items):
@@ -1352,6 +1402,7 @@ if VIEW == "input":
                                    key="upm_%s_%s_%d" % (period, name,
                                                          st.session_state.get(nkey, 0)))
             mine = ch_files(kept, name)
+            mine_keys = ch_file_keys(kept, name)   # 시각 조회용 키
             if ups:
                 merged, skipped = add_ch_files(mine, [(u.name, u.getvalue()) for u in ups])
                 _save_channel(name, merged)
@@ -1367,7 +1418,9 @@ if VIEW == "input":
             if mine:
                 for j, (_fn, _data) in enumerate(mine):
                     _c = _box.columns([3, 2], vertical_alignment="center")
-                    _c[0].caption("✅ {}. **{}** · {:,.0f}KB".format(j + 1, _fn, len(_data) / 1024))
+                    _w = fmt_when(kept_times.get(mine_keys[j])) if j < len(mine_keys) else ""
+                    _c[0].caption("✅ {}. **{}** · {:,.0f}KB".format(j + 1, _fn, len(_data) / 1024)
+                                  + ("  \n🕒 {} 등록".format(_w) if _w else ""))
                     # 버튼 key 에 파일 내용 크기를 넣어, 지운 뒤 번호가 당겨져도 다른 파일 버튼으로 착각하지 않게
                     if _c[1].button("지우기", key="delfile_%s_%s_%d_%d" % (period, name, j, len(_data))):
                         _save_channel(name, [x for k, x in enumerate(mine) if k != j])
@@ -1411,7 +1464,9 @@ if VIEW == "input":
                 except Exception:
                     pass
             if _kept_srk and _kept_srk[1]:
-                st.caption("✅ 보관됨 — **{}**".format(_kept_srk[0]))
+                _srk_when = fmt_when(load_month_file_times(srk_key).get("스룩페이"))
+                st.caption("✅ 보관됨 — **{}**".format(_kept_srk[0])
+                           + ("  \n🕒 {} 등록".format(_srk_when) if _srk_when else ""))
         if srk is not None:
             sig = "{}:{}:{}".format(period, srk.name, srk.size)
             try:

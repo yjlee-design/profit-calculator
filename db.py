@@ -633,11 +633,22 @@ def save_month_files(period, files):
     if not files:
         return 0
     with connect() as cn, cn.cursor() as cur:
-        cur.execute("delete from monthly_input where period = %s", (period,))
-        cur.executemany(
-            "insert into monthly_input(period, channel, filename, content) "
-            "values (%s, %s, %s, %s)",
-            [(period, ch, fn, data) for ch, (fn, data) in files.items()])
+        # 이번에 없는 채널만 지운다 (예전엔 그 달을 통째로 지웠다)
+        cur.execute("delete from monthly_input "
+                    "where period = %s and not (channel = any(%s))",
+                    (period, list(files.keys())))
+        for ch, (fn, data) in files.items():
+            # 내용이 똑같으면 아무것도 안 한다 -> saved_at(등록 시각)이 보존된다
+            cur.execute(
+                "insert into monthly_input(period, channel, filename, content) "
+                "values (%s, %s, %s, %s) "
+                "on conflict (period, channel) do update set "
+                "  filename = excluded.filename, "
+                "  content  = excluded.content, "
+                "  saved_at = now() "
+                "where monthly_input.filename is distinct from excluded.filename "
+                "   or monthly_input.content  is distinct from excluded.content",
+                (period, ch, fn, data))
         cn.commit()
     return len(files)
 
@@ -649,6 +660,13 @@ def load_month_files(period):
                    "where period = %s", (period,)):
         out[r["channel"]] = (r["filename"], bytes(r["content"]))
     return out
+
+
+def month_file_times(period):
+    """{채널명: 보관한 시각}  — 매출 파일을 언제 등록했는지"""
+    return {r["channel"]: r["saved_at"]
+            for r in _rows("select channel, saved_at from monthly_input "
+                           "where period = %s", (period,))}
 
 
 def months_with_input():
